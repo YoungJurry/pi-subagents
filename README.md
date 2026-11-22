@@ -115,9 +115,10 @@ No environment variables are used. Reload/restart after changing the file.
 
 ### `wait`
 
-No parameters. Returns the first settled result available to `wait`, or immediately
-when nothing is running. If completed results are already queued for automatic
-delivery, `wait` can return a short notice so Pi can append them at the end of the turn.
+No parameters. Returns the next available report (an interim reply or a final
+result), or immediately when nothing is running. If reports are already queued
+for automatic delivery, `wait` can return a short notice so Pi can append them
+at the end of the turn.
 
 ### `agent`
 
@@ -133,7 +134,8 @@ delivery, `wait` can return a short notice so Pi can append them at the end of t
 At least one of `message`, `model`, or `thinking` is required.
 
 - Running target: `message` is a steer; model/thinking switch applies to the next
-  request.
+  request. If Pi finishes a reply before consuming a steer in the same run, that
+  reply is delivered as `status="running"`. The final result arrives separately.
 - Queued/starting target: the message is delivered with the start; the new
   model/thinking is used when it starts.
 - Finished/saved target: `message` resumes the same session as a follow-up task.

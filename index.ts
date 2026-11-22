@@ -3,7 +3,7 @@
  *
  * Lightweight scope:
  * - task({ context, tasks[] }) starts child Pi sessions and returns IDs immediately.
- * - wait() returns the first settled result, or immediately when nothing is running.
+ * - wait() returns the next report, or immediately when nothing is running.
  * - Results auto-deliver as a follow-up message; full transcripts stay on disk.
  * - /subagents lists, views, stops and resumes child sessions.
  *
@@ -214,7 +214,7 @@ const BUILTIN_AGENTS: Record<string, AgentDefinition> = {
 const TASK_DESCRIPTION =
 	"Delegate independent work to subagents in one batch. Results auto-deliver, so do not poll. agent defaults to task; use scout or review for read-only work, or a custom agent name. Give each task a self-contained assignment; put shared background in context, not in every task.";
 
-const WAIT_DESCRIPTION = "Wait for the first settled subagent result; use only when blocked.";
+const WAIT_DESCRIPTION = "Wait for the next subagent report (interim reply or final result); use only when blocked.";
 
 const TaskItem = Type.Object(
 	{
@@ -1423,8 +1423,17 @@ class SubagentManager {
 			this.renderWidget();
 			let lastAssistant: AssistantMessage | undefined;
 			record.unsubscribe = child.subscribe((event) => {
-				if (event?.type === "message_end" && event.message?.role === "assistant") {
+				if (event.type === "message_end" && event.message.role === "assistant") {
 					lastAssistant = event.message;
+				} else if (event.type === "message_start" && event.message.role === "user") {
+					// Pi can drain a steer and start another request inside the same prompt().
+					// Forward the completed reply now, before the follow-up replaces it.
+					const previous = lastAssistant;
+					lastAssistant = undefined;
+					if (previous?.stopReason === "stop" && !previous.content.some((part) => part.type === "toolCall")) {
+						const text = textOf(previous);
+						if (text && !record.stopRequested) this.publishResult(record, "running", text);
+					}
 				}
 				if (event?.type === "tool_execution_start") {
 					record.activity = event.toolName;
@@ -1480,7 +1489,7 @@ class SubagentManager {
 					: "Subagent results are available above.");
 				if (!lastAssistant) break;
 			}
-			// Read this run's events, not old history (whose length can change during compaction).
+			// Report the final reply from this run (earlier replies already forwarded above).
 			const last = lastAssistant;
 			record.result = textOf(last);
 			if (record.stopRequested || last?.stopReason === "aborted") {
@@ -1567,20 +1576,25 @@ class SubagentManager {
 	private deliver(record: TaskRecord): void {
 		if (this.closed || record.finalized) return;
 		record.finalized = true;
+		this.renderWidget();
+		this.publishResult(record, record.status, record.result ?? "", record.error);
+	}
+
+	private publishResult(record: TaskRecord, status: Status, text: string, error?: string): void {
+		if (this.closed) return;
 		this.pruneDelivered();
 		const result: TaskResult = {
 			deliveryId: randomUUID(),
 			id: record.id,
 			name: record.name,
 			agent: record.agent,
-			status: record.status,
-			text: record.result ?? "",
+			status,
+			text,
 			sessionFile: record.sessionFile,
-			error: record.error,
+			error,
 			durationMs: (record.endedAt ?? Date.now()) - record.startedAt,
 			...(record.extensionWarnings?.length ? { warnings: [...record.extensionWarnings] } : {}),
 		};
-		this.renderWidget();
 		const waiter = this.waiters.shift();
 		if (waiter) {
 			waiter.resolve(result);
@@ -2071,7 +2085,7 @@ export default function subagents(pi: ExtensionAPI, tree?: TaskTree, host?: Task
 			const mgr = getManager(ctx);
 			const result = await mgr.wait(signal);
 			if (result === "auto-delivery") {
-				return { content: [{ type: "text", text: "Completed subagent results are queued for automatic delivery." }], details: {} };
+				return { content: [{ type: "text", text: "Subagent reports are queued for automatic delivery." }], details: {} };
 			}
 			if (!result) {
 				return { content: [{ type: "text", text: "No running subagents." }], details: {} };

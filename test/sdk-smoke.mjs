@@ -5,6 +5,7 @@ import { mkdtempSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
 const root = mkdtempSync(join(tmpdir(), 'pi-subagents-sdk-smoke-'));
 const agentDir = join(root, 'agent');
 const cwd = join(root, 'workspace');
@@ -37,6 +38,20 @@ const { createAssistantMessageEventStream } = await import('@earendil-works/pi-a
 const pluginPath = fileURLToPath(new URL('../index.ts', import.meta.url));
 const requests = [];
 const mode = process.argv[2] ?? 'wait';
+const deferred = () => {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return { promise, resolve };
+};
+const firstReply = deferred();
+const finalReply = deferred();
+async function until(predicate) {
+  for (let i = 0; i < 200; i++) {
+    if (predicate()) return;
+    await delay(20);
+  }
+  assert.fail('timed out waiting for the offline SDK session');
+}
 let controlledChildId;
 const provider = {
   baseUrl: 'https://offline.invalid', apiKey: 'offline-test-not-a-credential', api: 'openai-completions',
@@ -48,13 +63,29 @@ const provider = {
     assert.ok(stage >= 0, 'missing mock stage');
     assert.ok(!JSON.stringify(context.messages).includes('UNTRUSTED_PROJECT_ROLE_MUST_NOT_LOAD'));
     const called = name => context.messages.some(m => m.role === 'assistant' && m.content.some(c => c.type === 'toolCall' && c.name === name));
-    let content, stopReason;
+    let content, stopReason, responseGate;
     const after = context.messages.findLastIndex(m => m.role === 'user' && JSON.stringify(m).includes('ROOT_AFTER_CHILD_SHUTDOWN'));
     const codemodeAfter = after >= 0 && context.messages.slice(after + 1).some(m => m.role === 'assistant' && m.content.some(c => c.type === 'toolCall' && c.name === 'codemode'));
     const control = context.messages.findLastIndex(m => m.role === 'user' && /ROOT_(SWITCH|RESUME)_SAVED/.test(JSON.stringify(m)));
     const resuming = control >= 0 && JSON.stringify(context.messages[control]).includes('ROOT_RESUME_SAVED');
     const calledControl = name => context.messages.slice(control + 1).some(m => m.role === 'assistant' && m.content.some(c => c.type === 'toolCall' && c.name === name));
-    if (control >= 0 && !calledControl('agent')) {
+    if (mode === 'steer') {
+      const hasSteer = context.messages.some(m => m.role === 'user' && JSON.stringify(m).includes('SDK_STEER_VERIFY'));
+      if (stage === 1) {
+        content = [{ type: 'text', text: hasSteer ? 'FINAL_CHILD_REPLY' : 'FIRST_CHILD_REPLY' }];
+        stopReason = 'stop';
+        responseGate = hasSteer ? finalReply : firstReply;
+      } else if (!called('task')) {
+        content = [{ type: 'toolCall', id: 'start-steer-child', name: 'task', arguments: { context: 'offline steer test', tasks: [{ task: 'SMOKE_LEVEL_1' }] } }];
+        stopReason = 'toolUse';
+      } else if (hasSteer && !called('agent')) {
+        content = [{ type: 'toolCall', id: 'steer-child', name: 'agent', arguments: { id: controlledChildId, message: 'SDK_STEER_VERIFY' } }];
+        stopReason = 'toolUse';
+      } else {
+        content = [{ type: 'text', text: 'ROOT_DONE' }];
+        stopReason = 'stop';
+      }
+    } else if (control >= 0 && !calledControl('agent')) {
       content = [{ type: 'toolCall', id: `control-${requests.length}`, name: 'agent', arguments: resuming ? { id: controlledChildId, message: 'continue saved child' } : { id: controlledChildId, model: 'test/selected:high' } }];
       stopReason = 'toolUse';
     } else if (resuming && !calledControl('wait')) {
@@ -80,8 +111,12 @@ const provider = {
     requests.push({ stage, model: model.id, thinking: options?.reasoning, stopReason });
     const message = { role: 'assistant', content, api: model.api, provider: model.provider, model: model.id, stopReason, timestamp: Date.now(), usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
     stream.push({ type: 'start', partial: { ...message, content: [] } });
-    stream.push({ type: 'done', reason: stopReason, message });
-    stream.end();
+    const finish = () => {
+      stream.push({ type: 'done', reason: stopReason, message });
+      stream.end();
+    };
+    if (responseGate) void responseGate.promise.then(finish);
+    else finish();
     return stream;
   },
 };
@@ -97,8 +132,32 @@ await loader.reload();
 assert.equal(loader.getExtensions().errors.length, 0, JSON.stringify(loader.getExtensions().errors));
 const extensionErrors = [];
 const { session } = await api.createAgentSession({ cwd, agentDir, modelRuntime: runtime, model: runtime.getModel('test', 'mock'), thinkingLevel: 'high', settingsManager: settings, resourceLoader: loader });
-try {
-  await session.bindExtensions({ mode: 'print', onError: (error) => extensionErrors.push(error) });
+async function smokeSteer() {
+  await session.prompt('SMOKE_LEVEL_0');
+  controlledChildId = session.messages.find(m => m.role === 'toolResult' && m.toolName === 'task').details.tasks[0].id;
+  await until(() => requests.some(r => r.stage === 1));
+  await session.prompt('SDK_STEER_VERIFY');
+  const steer = session.messages.find(m => m.role === 'toolResult' && m.toolName === 'agent');
+  assert.equal(steer.content[0].text, `Message queued to running subagent ${controlledChildId}`);
+  const reports = () => session.sessionManager.getBranch()
+    .filter(e => e.type === 'custom_message' && e.customType === 'subagent-result')
+    .flatMap(e => e.details.results ?? [e.details]);
+
+  firstReply.resolve();
+  await until(() => reports().length > 0);
+  assert.equal(requests.filter(r => r.stage === 1).length, 2);
+  assert.deepEqual(reports().map(r => [r.id, r.status, r.text]), [[controlledChildId, 'running', 'FIRST_CHILD_REPLY']]);
+  finalReply.resolve();
+  await until(() => reports().length > 1);
+  assert.deepEqual(reports().map(r => [r.id, r.status, r.text]), [
+    [controlledChildId, 'running', 'FIRST_CHILD_REPLY'],
+    [controlledChildId, 'completed', 'FINAL_CHILD_REPLY'],
+  ]);
+  assert.deepEqual(extensionErrors, []);
+  console.log(JSON.stringify({ pass: true, mode, root, paidModelRequests: 0 }));
+}
+
+async function smokeNested() {
   await session.prompt('SMOKE_LEVEL_0');
   assert.equal(session.getLastAssistantText(), 'LEVEL_0_DONE');
   await session.prompt('ROOT_AFTER_CHILD_SHUTDOWN');
@@ -149,7 +208,15 @@ try {
   }
   assert.deepEqual(extensionErrors, []);
   console.log(JSON.stringify({ pass: true, mode, root, requests, sessions: starts.length, childShutdowns: stopped.length, paidModelRequests: 0 }, null, 2));
+}
+
+try {
+  await session.bindExtensions({ mode: 'print', onError: (error) => extensionErrors.push(error) });
+  if (mode === 'steer') await smokeSteer();
+  else await smokeNested();
 } finally {
+  firstReply.resolve();
+  finalReply.resolve();
   await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' });
   session.dispose();
 }

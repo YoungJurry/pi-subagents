@@ -197,6 +197,9 @@ async function fixture(t, options = {}) {
                 async setModel(next) { this.model = next; },
                 setThinkingLevel(next) { this.thinkingLevel = next; },
                 async steer(text) { this.steered = text; },
+                emitMessage(type, message) {
+                    for (const listener of listeners) listener({ type, message });
+                },
                 async prompt(text) {
                     sessionManager.flush();
                     this.promptText = text;
@@ -288,9 +291,9 @@ async function fixture(t, options = {}) {
     };
 }
 
-test("tool schemas/descriptions stay byte-identical; only the original two hooks", async (t) => {
+test("tool schemas/descriptions match the expected contract; only the original two hooks", async (t) => {
     const contract = source.slice(source.indexOf("const TASK_DESCRIPTION"), source.indexOf("function parseList"));
-    assert.equal(createHash("sha256").update(contract).digest("hex"), "be22467f497f4432a73876d61dcd9bcaa2f701b5c986f5e523924f4e9bde6417");
+    assert.equal(createHash("sha256").update(contract).digest("hex"), "1b4b38239a50cb40061a5bd79ea084a27b84a2a4000096e8e4af303732196d95");
     const f = await fixture(t);
     assert.deepEqual(f.hooks, ["session_start", "session_shutdown"]);
     assert.deepEqual(f.tools.map((tool) => tool.name), ["task", "wait", "agent"]);
@@ -305,7 +308,7 @@ test("wait after handoff returns no duplicate, even if the wake-up was cleared",
     assert.equal(f.wakeups.length, 1);
     f.clearQueue(); // Mirrors Pi's clearQueue: follow-ups go, context-only messages remain.
     const waiting = await wait.execute("wait-call", {}, undefined, undefined, f.ctx);
-    assert.equal(waiting.content[0].text, "Completed subagent results are queued for automatic delivery.");
+    assert.equal(waiting.content[0].text, "Subagent reports are queued for automatic delivery.");
     f.boundary();
     assert.equal(f.parentEntries.length, 1);
     assert.match(f.parentEntries[0].content, /answer/);
@@ -373,6 +376,48 @@ test("wait takes an available result past an earlier automatic handoff", async (
     assert.equal(f.durable.length, 1);
     assert.match(f.durable[0].content, /already queued/);
 });
+
+for (const waiting of [false, true]) {
+    test(`a steer preserves the first reply before the final result (${waiting ? "wait" : "automatic"})`, async (t) => {
+        const first = deferred();
+        const followUp = deferred();
+        t.after(() => first.resolve());
+        const f = await fixture(t);
+        f.behaviors.push({ gate: followUp, text: "verified reply", async run(child) {
+            await first.promise;
+            const emitReply = (stopReason, text) => child.emitMessage("message_end", {
+                role: "assistant", stopReason, content: [{ type: "text", text }],
+            });
+            emitReply("error", "failed request, not a report");
+            emitReply("stop", "first reply");
+            child.emitMessage("message_start", { role: "user", content: child.steered });
+            child.emitMessage("message_start", { role: "user", content: "another queued message" });
+        } });
+        const [record] = await f.start([{ task: "answer, then verify" }]);
+        await until(() => f.children[0]?.promptText);
+        assert.equal((await f.manager.message(f.ctx, record.id, "please verify")).kind, "steered");
+        const pending = waiting ? f.manager.wait() : undefined;
+        first.resolve();
+        if (!waiting) await until(() => f.durable.length === 1);
+        const initial = waiting ? await pending : f.durable[0].details;
+        assert.equal(initial.id, record.id);
+        assert.equal(initial.status, "running");
+        assert.equal(initial.text, "first reply");
+        assert.equal(record.finished, false);
+        assert.equal(record.finalized, undefined);
+        if (!waiting) f.boundary();
+
+        const finalReport = f.manager.wait();
+        followUp.resolve();
+        const final = await finalReport;
+        assert.equal(final.id, initial.id);
+        assert.notEqual(final.deliveryId, initial.deliveryId);
+        assert.equal(final.status, "completed");
+        assert.equal(final.text, "verified reply");
+        assert.equal(await f.manager.wait(), undefined);
+        assert.equal(f.durable.length, 0);
+    });
+}
 
 test("more waiters than results all settle, without duplicate deliveries", async (t) => {
     const f = await fixture(t);
