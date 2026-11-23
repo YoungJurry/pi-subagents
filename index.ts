@@ -212,7 +212,7 @@ const BUILTIN_AGENTS: Record<string, AgentDefinition> = {
 };
 
 const TASK_DESCRIPTION =
-	"Delegate independent work to subagents in one batch. Results auto-deliver, so do not poll. agent defaults to task; use scout or review for read-only work, or a custom agent name. Give each task a self-contained assignment; put shared background in context, not in every task.";
+	"Delegate independent work to subagents in one batch. Results auto-deliver; do not poll. Continue with other useful work while they run, and call wait only when nothing else can proceed. agent defaults to task; use scout or review for read-only work, or a custom agent name. Give each task a self-contained assignment; put shared background in context, not in every task.";
 
 const WAIT_DESCRIPTION = "Wait for the next subagent report (interim reply or final result); use only when blocked.";
 
