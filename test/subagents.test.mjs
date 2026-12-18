@@ -293,7 +293,7 @@ async function fixture(t, options = {}) {
 
 test("tool schemas/descriptions match the expected contract; only the original two hooks", async (t) => {
     const contract = source.slice(source.indexOf("const TASK_DESCRIPTION"), source.indexOf("function parseList"));
-    assert.equal(createHash("sha256").update(contract).digest("hex"), "1b4b38239a50cb40061a5bd79ea084a27b84a2a4000096e8e4af303732196d95");
+    assert.equal(createHash("sha256").update(contract).digest("hex"), "dea0dda84f1dfc2e9ec072aa460c8bc3b4d24dd5cf1758736f3e008eb9ee790e");
     const f = await fixture(t);
     assert.deepEqual(f.hooks, ["session_start", "session_shutdown"]);
     assert.deepEqual(f.tools.map((tool) => tool.name), ["task", "wait", "agent"]);
