@@ -11,7 +11,7 @@
  * seance, structured yield, completion probe, detached runner.
  */
 import { randomUUID } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -47,6 +47,7 @@ const USER_CONFIG_PATH = join(getAgentDir(), "subagents.json");
 
 interface ExtensionConfig {
 	maxConcurrent?: number;
+	maxResultChars?: number;
 	autoCleanOrphans?: boolean;
 	defaultModel?: string | null;
 }
@@ -65,6 +66,9 @@ function loadConfig(): ExtensionConfig {
 }
 
 const CONFIG = loadConfig();
+const resultLimit = CONFIG.maxResultChars ?? 16000;
+const MAX_RESULT_CHARS = resultLimit === -1 ? Infinity
+	: Number.isSafeInteger(resultLimit) && resultLimit > 0 ? resultLimit : 16000;
 
 function defaultModelSpec(): string | undefined {
 	const spec = CONFIG.defaultModel;
@@ -145,6 +149,7 @@ interface TaskResult {
 	agent: string;
 	status: Status;
 	text: string;
+	fullResultFile?: string;
 	sessionFile?: string;
 	error?: string;
 	durationMs: number;
@@ -168,7 +173,7 @@ interface SavedTask {
 	sessionId?: string;
 }
 
-const SUBAGENT_PREAMBLE = "你是受主 Agent 委派的子 Agent。根据收到的任务工作。";
+const SUBAGENT_PREAMBLE = "你是受主 Agent 委派的子 Agent。根据收到的任务工作。汇报时结论优先，保留关键证据、验证结果和未解决的问题。除非任务要求完整内容，否则简洁汇报，避免重复背景和大段日志。";
 
 const BUILTIN_AGENTS: Record<string, AgentDefinition> = {
 	task: {
@@ -417,20 +422,52 @@ function modelLabel(spec: string | undefined, thinking: string | undefined): str
 	return `${base}:${thinking || "inherit"}`;
 }
 
-function preview(text: string, limit = 5000): string {
-	if (text.length <= limit) return text;
-	const head = text.slice(0, limit);
-	const cut = head.lastIndexOf("\n");
-	return (cut > limit / 2 ? head.slice(0, cut) : head) + "\n[preview truncated]";
+// Prepare once per report, not per delivery attempt. Retries reuse the same private file.
+function saveFullResult(text: string): string | undefined {
+	let dir: string | undefined;
+	try {
+		dir = mkdtempSync("/tmp/pi-subagents-");
+		const file = join(dir, "result.md");
+		writeFileSync(file, text, { flag: "wx", mode: 0o600 });
+		return file;
+	} catch {
+		if (dir) {
+			try {
+				rmSync(dir, { recursive: true, force: true });
+			} catch {
+				// Cleanup must not prevent delivery of the preview.
+			}
+		}
+		return undefined;
+	}
+}
+
+function preview(text: string): string {
+	const budget = Math.min(8000, MAX_RESULT_CHARS);
+	const headSize = Math.round(budget * 0.6);
+	const tailSize = budget - headSize;
+	// Never split a UTF-16 surrogate pair at either edge of the omitted span.
+	const head = text.slice(0, headSize).replace(/[\uD800-\uDBFF]$/, "");
+	const tail = text.slice(text.length - tailSize).replace(/^[\uDC00-\uDFFF]/, "");
+	return `${head}\n[preview truncated: ${text.length - head.length - tail.length} characters omitted]\n${tail}`;
 }
 
 function formatResult(result: TaskResult): string {
+	const truncated = result.text.length > MAX_RESULT_CHARS;
+	const output = truncated
+		? `<output truncated="true" totalChars="${result.text.length}">\n${preview(result.text)}\n</output>`
+		: `<output>\n${result.text}\n</output>`;
 	const body = (result.error ? `<error>${result.error}</error>` : "")
-		+ (result.text || !result.error ? `<output>\n${preview(result.text)}\n</output>` : "");
-	const pointer =
-		result.text.length > 5000 && result.sessionFile
-			? `\n<full-transcript>${result.sessionFile}</full-transcript>`
-			: "";
+		+ (result.text || !result.error ? output : "");
+	let pointer = "";
+	if (truncated) {
+		if (result.fullResultFile) {
+			pointer = `\n<full-result>${result.fullResultFile}</full-result>`;
+		} else {
+			pointer = "\n[Could not save the full report in /tmp.]";
+			if (result.sessionFile) pointer += `\n<full-transcript>${result.sessionFile}</full-transcript>`;
+		}
+	}
 	const warnings = result.warnings?.length ? `\n<warnings>\n${result.warnings.join("\n")}\n</warnings>` : "";
 	return `<task-result id="${result.id}" agent="${result.agent}" status="${result.status}" duration="${Math.round(result.durationMs / 1000)}s">\n${body}${warnings}${pointer}\n</task-result>`;
 }
@@ -1595,6 +1632,7 @@ class SubagentManager {
 			durationMs: (record.endedAt ?? Date.now()) - record.startedAt,
 			...(record.extensionWarnings?.length ? { warnings: [...record.extensionWarnings] } : {}),
 		};
+		if (text.length > MAX_RESULT_CHARS) result.fullResultFile = saveFullResult(text);
 		const waiter = this.waiters.shift();
 		if (waiter) {
 			waiter.resolve(result);

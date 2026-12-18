@@ -38,6 +38,7 @@ User configuration lives at:
 ```json
 {
   "maxConcurrent": 2,
+  "maxResultChars": 16000,
   "autoCleanOrphans": true,
   "defaultModel": null
 }
@@ -50,6 +51,9 @@ and survives git updates. Partial user configs are merged over the defaults.
   `2`; clamped to `1–32`. Extra tasks wait in a FIFO queue. A parent blocked in
   `wait` or parked until its descendants finish lends its slot back, then
   reacquires one before continuing, so nested delegation also works at `1`.
+- `maxResultChars`: inline interim and final replies up to this many UTF-16
+  code units per report (default `16000`). Set `-1` to disable preview truncation.
+  Other non-positive or invalid values use the default.
 - `autoCleanOrphans`: remove child-session groups whose recorded parent session
   file no longer exists. Default `true`.
 - `defaultModel`: optional `provider/model-id[:thinking]` selector for children
@@ -112,6 +116,22 @@ No environment variables are used. Reload/restart after changing the file.
 - Reports are saved in the parent transcript independently of the best-effort
   follow-up that wakes the parent. Clearing Pi's message queue cannot discard
   a report. If sending a report fails, it remains available through `wait`.
+
+### Long reports
+
+Automatic delivery and `wait` use the same policy. Short replies are unchanged.
+Above the limit, the parent sees the beginning and end (60/40 split, up to
+8,000 characters or the configured limit, whichever is smaller), an omission
+count, and a `<full-result>` path. Use `read` on that path for just the reply,
+without parsing the child session. Previewing a reply does not change its
+status or recover text the model never generated.
+
+Each oversized report gets its own `/tmp/pi-subagents-XXXXXX/result.md`
+(private directory 0700, file 0600). Delivery retries reuse that file. These
+files are temporary: they remain available after delivery until system cleanup.
+If saving fails, the preview says so and includes the transcript path when
+available. Normal session storage and the full text in report details are
+unchanged.
 
 ### `wait`
 
@@ -200,9 +220,9 @@ journals, and cyclic parent links are ignored safely.
 
 ### Built-in role instructions
 
-The shared introduction is only:
+The shared introduction is:
 
-> 你是受主 Agent 委派的子 Agent。根据收到的任务工作。
+> 你是受主 Agent 委派的子 Agent。根据收到的任务工作。汇报时结论优先，保留关键证据、验证结果和未解决的问题。除非任务要求完整内容，否则简洁汇报，避免重复背景和大段日志。
 
 `task` is a general-purpose executor: inspect first, preserve unrelated work,
 make minimal changes, keep scratch files in `/tmp`, and verify the result.

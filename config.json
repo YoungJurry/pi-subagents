@@ -1,4 +1,5 @@
 {
   "maxConcurrent": 2,
+  "maxResultChars": 16000,
   "autoCleanOrphans": true
 }

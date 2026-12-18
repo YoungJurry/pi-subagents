@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import ts from "typescript";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -232,7 +232,20 @@ async function fixture(t, options = {}) {
     const fakeTui = { matchesKey: () => false, truncateToWidth: (x) => x, visibleWidth: (x) => x.length };
     for (const name of ["Box", "Container", "Spacer", "Text"]) fakeTui[name] = class {};
     const type = Object.fromEntries(["Object", "String", "Array", "Optional"].map((name) => [name, (...args) => ({ type: name, args })]));
+    const reportDirs = [];
     const modules = {
+        "node:fs": {
+            ...await import("node:fs"),
+            mkdtempSync(prefix) {
+                const dir = mkdtempSync(prefix);
+                reportDirs.push(dir);
+                return dir;
+            },
+            writeFileSync(...args) {
+                if (options.failReportWrite) throw new Error("disk full");
+                return writeFileSync(...args);
+            },
+        },
         "@earendil-works/pi-coding-agent": fakePi,
         "@earendil-works/pi-ai": { StringEnum: (values) => values },
         "@earendil-works/pi-tui": fakeTui,
@@ -274,10 +287,11 @@ async function fixture(t, options = {}) {
         manager.shutdown();
         await rootHandlers.get("session_shutdown")?.();
         await manager.settled();
+        for (const dir of reportDirs) rmSync(dir, { recursive: true, force: true });
         rmSync(root, { recursive: true, force: true });
     });
     return {
-        root, manager, ctx, children, behaviors, durable, wakeups, hooks, tools, commands, stopTimers,
+        root, manager, ctx, children, behaviors, durable, wakeups, hooks, tools, commands, stopTimers, reportDirs,
         exports: module.namespace,
         failSends() { sendsFail = true; },
         clearQueue() { wakeups.length = 0; },
@@ -485,6 +499,80 @@ for (const stopReason of ["error", "aborted", "length"]) {
         assert.equal(result.error, "new failure");
     });
 }
+
+test("automatic delivery previews both ends and saves only the full reply privately in /tmp", async (t) => {
+    const f = await fixture(t);
+    const head = "开".repeat(4800);
+    const tail = "尾".repeat(3200);
+    const text = head + "m".repeat(8001) + tail;
+    f.behaviors.push({ text });
+    await f.start([{ task: "report" }]);
+    await until(() => f.durable.length === 1);
+    const { content, details } = f.durable[0];
+    assert.equal(details.status, "completed");
+    assert.equal(details.text, text);
+    assert.match(content, /<output truncated="true" totalChars="16001">/);
+    assert.ok(content.includes(head + "\n[preview truncated: 8001 characters omitted]\n" + tail));
+    const file = details.fullResultFile;
+    assert.match(file, /^\/tmp\/pi-subagents-[^/]+\/result\.md$/);
+    assert.ok(content.includes(`<full-result>${file}</full-result>`));
+    assert.equal(statSync(dirname(file)).mode & 0o777, 0o700);
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+    assert.equal(readFileSync(file, "utf8"), text);
+    assert.equal(f.exports.formatResult(details), content);
+    assert.equal(f.reportDirs.length, 1);
+});
+
+test("inline replies at the limit, disabled previews and invalid limits create no files", async (t) => {
+    for (const [config, size] of [[{}, 16000], [{ maxResultChars: -1 }, 20000], [{ maxResultChars: 0 }, 16000]]) {
+        const f = await fixture(t, { config });
+        const text = "x".repeat(size);
+        f.behaviors.push({ text });
+        await f.start([{ task: "report" }]);
+        const result = await f.manager.wait();
+        assert.ok(f.exports.formatResult(result).includes(`<output>\n${text}\n</output>`));
+        assert.equal(f.reportDirs.length, 0);
+    }
+});
+
+test("wait uses the configured preview limit without splitting surrogate pairs", async (t) => {
+    const f = await fixture(t, { config: { maxResultChars: 10 } });
+    const text = "start😀middle😀end";
+    f.behaviors.push({ text });
+    const tool = (name) => f.tools.find((entry) => entry.name === name);
+    await tool("task").execute("task", { context: "shared", tasks: [{ task: "report" }] }, undefined, undefined, f.ctx);
+    const result = await tool("wait").execute("wait", {}, undefined, undefined, f.ctx);
+    assert.match(result.content[0].text, /start\n\[preview truncated: 10 characters omitted\]\nend/);
+    assert.ok(result.content[0].text.includes(`<full-result>${result.details.fullResultFile}</full-result>`));
+    assert.equal(readFileSync(result.details.fullResultFile, "utf8"), text);
+});
+
+test("resuming a child never overwrites its previous long report", async (t) => {
+    const f = await fixture(t, { config: { maxResultChars: 4 } });
+    f.behaviors.push({ text: "first" }, { text: "second" });
+    const [record] = await f.start([{ task: "report" }]);
+    const first = await f.manager.wait();
+    await f.manager.resume(f.ctx, record.id, "follow up");
+    const second = await f.manager.wait();
+    assert.notEqual(first.fullResultFile, second.fullResultFile);
+    assert.equal(readFileSync(first.fullResultFile, "utf8"), "first");
+    assert.equal(readFileSync(second.fullResultFile, "utf8"), "second");
+});
+
+test("a failed temporary write cleans up and falls back to the transcript without hiding model failure", async (t) => {
+    const f = await fixture(t, { config: { maxResultChars: 5 }, failReportWrite: true });
+    f.behaviors.push({ text: "unfinished", stopReason: "length" });
+    await f.start([{ task: "report" }]);
+    const result = await f.manager.wait();
+    const rendered = f.exports.formatResult(result);
+    assert.equal(result.status, "failed");
+    assert.match(rendered, /Subagent reached its output limit/);
+    assert.match(rendered, /Could not save the full report/);
+    assert.ok(rendered.includes(`<full-transcript>${result.sessionFile}</full-transcript>`));
+    assert.doesNotMatch(rendered, /<full-result>/);
+    assert.equal(f.reportDirs.length, 1);
+    assert.equal(existsSync(f.reportDirs[0]), false);
+});
 
 test("partial failure text is retained with its error", async (t) => {
     const f = await fixture(t);
@@ -783,7 +871,7 @@ test("general is not exposed in tool contracts and fails batch preflight as an u
 
 test("approved role prompts use only the single shared introduction", async (t) => {
     const f = await fixture(t);
-    const intro = "你是受主 Agent 委派的子 Agent。根据收到的任务工作。";
+    const intro = "你是受主 Agent 委派的子 Agent。根据收到的任务工作。汇报时结论优先，保留关键证据、验证结果和未解决的问题。除非任务要求完整内容，否则简洁汇报，避免重复背景和大段日志。";
     const agents = f.exports.loadAgents(f.ctx);
     assert.equal(f.exports.SUBAGENT_PREAMBLE, intro);
     assert.ok(agents.task.prompt.includes("你是一名专注的通用执行者，负责完成明确委派的任务。"));
