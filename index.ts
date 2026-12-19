@@ -472,6 +472,12 @@ function formatResult(result: TaskResult): string {
 	return `<task-result id="${result.id}" agent="${result.agent}" status="${result.status}" duration="${Math.round(result.durationMs / 1000)}s">\n${body}${warnings}${pointer}\n</task-result>`;
 }
 
+function formatDelivery(results: TaskResult[]): string {
+	const reports = results.map(formatResult).join("\n");
+	if (!results.some((result) => result.status === "completed")) return reports;
+	return reports + "\n[Subagents can make mistakes. If uncertainty could change your answer or next step, consider a spot-check rather than redoing the work.]";
+}
+
 function readTail(file: string, bytes = 200_000): string {
 	try {
 		const size = statSync(file).size;
@@ -1697,7 +1703,7 @@ class SubagentManager {
 			this.childFlush = (async () => {
 				try {
 					await this.host!.child.sendCustomMessage({
-						customType: "subagent-result", content: results.map(formatResult).join("\n"),
+						customType: "subagent-result", content: formatDelivery(results),
 						display: true, details: results.length === 1 ? results[0] : { results },
 					}, { triggerTurn: false });
 					return true;
@@ -1727,7 +1733,7 @@ class SubagentManager {
 			this.pi.sendMessage(
 				{
 					customType: "subagent-result",
-					content: results.map(formatResult).join("\n"),
+					content: formatDelivery(results),
 					display: true,
 					details: results.length === 1 ? results[0] : { results },
 				},
@@ -2128,7 +2134,7 @@ export default function subagents(pi: ExtensionAPI, tree?: TaskTree, host?: Task
 			if (!result) {
 				return { content: [{ type: "text", text: "No running subagents." }], details: {} };
 			}
-			return { content: [{ type: "text", text: formatResult(result) }], details: result };
+			return { content: [{ type: "text", text: formatDelivery([result]) }], details: result };
 		},
 	});
 

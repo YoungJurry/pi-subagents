@@ -419,7 +419,10 @@ for (const waiting of [false, true]) {
         assert.equal(initial.text, "first reply");
         assert.equal(record.finished, false);
         assert.equal(record.finalized, undefined);
-        if (!waiting) f.boundary();
+        if (!waiting) {
+            assert.equal(f.durable[0].content, f.exports.formatResult(initial));
+            f.boundary();
+        }
 
         const finalReport = f.manager.wait();
         followUp.resolve();
@@ -519,7 +522,7 @@ test("automatic delivery previews both ends and saves only the full reply privat
     assert.equal(statSync(dirname(file)).mode & 0o777, 0o700);
     assert.equal(statSync(file).mode & 0o777, 0o600);
     assert.equal(readFileSync(file, "utf8"), text);
-    assert.equal(f.exports.formatResult(details), content);
+    assert.ok(content.startsWith(f.exports.formatResult(details) + "\n[Subagents can make mistakes."));
     assert.equal(f.reportDirs.length, 1);
 });
 
@@ -544,6 +547,7 @@ test("wait uses the configured preview limit without splitting surrogate pairs",
     const result = await tool("wait").execute("wait", {}, undefined, undefined, f.ctx);
     assert.match(result.content[0].text, /start\n\[preview truncated: 10 characters omitted\]\nend/);
     assert.ok(result.content[0].text.includes(`<full-result>${result.details.fullResultFile}</full-result>`));
+    assert.match(result.content[0].text, /<\/task-result>\n\[Subagents can make mistakes\./);
     assert.equal(readFileSync(result.details.fullResultFile, "utf8"), text);
 });
 
@@ -646,6 +650,9 @@ test("small result batches acknowledge each constituent report", async (t) => {
     await delay(80);
     assert.equal(f.durable.length, 1);
     assert.equal(f.durable[0].details.results.length, 2);
+    const { content, details } = f.durable[0];
+    assert.ok(content.startsWith(details.results.map(f.exports.formatResult).join("\n") + "\n[Subagents can make mistakes."));
+    assert.equal(content.match(/Subagents can make mistakes/g)?.length, 1);
     f.boundary();
     assert.equal(await f.manager.wait(), undefined);
 });
