@@ -503,6 +503,8 @@ for (const stopReason of ["error", "aborted", "length"]) {
     });
 }
 
+const deliveryNote = "[Subagents may make mistakes, miss requirements, or misreport results. When in doubt, spot-check the relevant claims or outcomes rather than redoing the task.]";
+
 test("automatic delivery previews both ends and saves only the full reply privately in /tmp", async (t) => {
     const f = await fixture(t);
     const head = "开".repeat(4800);
@@ -522,7 +524,7 @@ test("automatic delivery previews both ends and saves only the full reply privat
     assert.equal(statSync(dirname(file)).mode & 0o777, 0o700);
     assert.equal(statSync(file).mode & 0o777, 0o600);
     assert.equal(readFileSync(file, "utf8"), text);
-    assert.ok(content.startsWith(f.exports.formatResult(details) + "\n[Subagents can make mistakes."));
+    assert.equal(content, f.exports.formatResult(details) + "\n" + deliveryNote);
     assert.equal(f.reportDirs.length, 1);
 });
 
@@ -547,7 +549,7 @@ test("wait uses the configured preview limit without splitting surrogate pairs",
     const result = await tool("wait").execute("wait", {}, undefined, undefined, f.ctx);
     assert.match(result.content[0].text, /start\n\[preview truncated: 10 characters omitted\]\nend/);
     assert.ok(result.content[0].text.includes(`<full-result>${result.details.fullResultFile}</full-result>`));
-    assert.match(result.content[0].text, /<\/task-result>\n\[Subagents can make mistakes\./);
+    assert.equal(result.content[0].text, f.exports.formatResult(result.details) + "\n" + deliveryNote);
     assert.equal(readFileSync(result.details.fullResultFile, "utf8"), text);
 });
 
@@ -651,8 +653,7 @@ test("small result batches acknowledge each constituent report", async (t) => {
     assert.equal(f.durable.length, 1);
     assert.equal(f.durable[0].details.results.length, 2);
     const { content, details } = f.durable[0];
-    assert.ok(content.startsWith(details.results.map(f.exports.formatResult).join("\n") + "\n[Subagents can make mistakes."));
-    assert.equal(content.match(/Subagents can make mistakes/g)?.length, 1);
+    assert.equal(content, details.results.map(f.exports.formatResult).join("\n") + "\n" + deliveryNote);
     f.boundary();
     assert.equal(await f.manager.wait(), undefined);
 });

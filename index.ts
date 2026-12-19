@@ -475,7 +475,7 @@ function formatResult(result: TaskResult): string {
 function formatDelivery(results: TaskResult[]): string {
 	const reports = results.map(formatResult).join("\n");
 	if (!results.some((result) => result.status === "completed")) return reports;
-	return reports + "\n[Subagents can make mistakes. If uncertainty could change your answer or next step, consider a spot-check rather than redoing the work.]";
+	return reports + "\n[Subagents may make mistakes, miss requirements, or misreport results. When in doubt, spot-check the relevant claims or outcomes rather than redoing the task.]";
 }
 
 function readTail(file: string, bytes = 200_000): string {
